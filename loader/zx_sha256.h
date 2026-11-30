@@ -139,8 +139,9 @@ static void zx_sha256(const unsigned char *data, size_t len, unsigned char out[3
 	zx_sha256_final(&ctx, out);
 }
 
-/* The per-installation AES key: sha256(release_key(32) || fingerprint(32)),
- * written into zx_derived_key (already holding the release key on entry). */
+/* The per-installation WRAPPING key: sha256(release_key(32) || fingerprint(32))
+ * - used only to unwrap the small ZXK1 key file, never to decrypt an app
+ * file directly. `derived` already holds the release key on entry. */
 static void zx_sha256_keyed(const unsigned char fingerprint[32], unsigned char derived[32])
 {
 	unsigned char combined[64];

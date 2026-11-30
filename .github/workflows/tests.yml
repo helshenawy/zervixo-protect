@@ -1,0 +1,19 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  obfuscator:
+    # Only the obfuscator (protect.php) runs here: it needs just PHP. The
+    # loader (loader/) is a native Zend extension built with the VS Build
+    # Tools + a PHP devel pack on Windows and is not covered by this CI -
+    # see loader/test/run.php, which needs that local toolchain to run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+      - run: php tests/run.php

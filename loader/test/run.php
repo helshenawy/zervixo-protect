@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 /*
  * Automated regression test for the loader (zx_loader.c): builds it with a
- * throw-away test key, runs the real encrypt -> reencrypt -> run cycle, and
- * checks every refusal path (no license, wrong machine, expired, corrupted).
+ * throw-away test key, runs the real encrypt -> wrap_key -> run cycle
+ * (envelope encryption: one release-wide content key, wrapped per machine),
+ * and checks every refusal path (no license, wrong machine, expired,
+ * corrupted file, missing/corrupted key file) plus the re-wrap promise that
+ * an update never has to touch already-encrypted app files again.
  *
  * Runs entirely in a temp copy - the committed zx_loader.c, zx_key.h
  * placeholder, and loader/test/hello.plain.php fixture are never touched.
@@ -82,22 +85,30 @@ preg_match('/MachineGuid\s+REG_SZ\s+(\S+)/', (string) $guidOutput, $m);
 $fingerprint = hash('sha256', 'zervixo|'.strtolower($m[1] ?? ''));
 $check(strlen($fingerprint) === 64 && ($m[1] ?? '') !== '', 'machine fingerprint read');
 
-shell_exec(escapeshellarg(PHP_BINARY).' '.escapeshellarg($loaderDir.'/reencrypt.php').' '
-    .escapeshellarg($tmp.'/release-key.bin').' '.escapeshellarg($tmp.'/app').' '.escapeshellarg($fingerprint));
-$check(! is_file($tmp.'/release-key.bin'), 'reencrypted to this machine, release key wiped');
+$keyFile = $tmp.'/zervixo.key';
+// release-key.bin is consumed and wiped by wrap_key.php, so take a copy
+// first - this harness still needs it afterward to issue a SECOND wrap
+// for the "wrong machine" / multi-install scenarios below.
+copy($tmp.'/release-key.bin', $tmp.'/release-key.bin.bak');
+shell_exec(escapeshellarg(PHP_BINARY).' '.escapeshellarg($loaderDir.'/wrap_key.php').' '
+    .escapeshellarg($tmp.'/release-key.bin').' '.escapeshellarg($keyFile).' '.escapeshellarg($fingerprint));
+$check(! is_file($tmp.'/release-key.bin'), 'content key wrapped for this machine, release key wiped');
+$check(is_file($keyFile) && filesize($keyFile) === 64, 'wrapped key file is the expected 64 bytes');
 
 // ---- 3. Run the protected fixture under each scenario ----------------------
 
 $extDir = dirname(PHP_BINARY).'/ext';
-$run = function (?string $licensePath) use ($tmp, $extDir): array {
-    $env = $licensePath !== null ? 'set "ZERVIXO_LICENSE_PATH='.$licensePath.'" && ' : 'set "ZERVIXO_LICENSE_PATH=" && ';
+$run = function (?string $licensePath, ?string $keyPath = null, ?string $script = null) use ($tmp, $extDir, $keyFile): array {
+    $keyPath ??= $keyFile;
+    $env = ($licensePath !== null ? 'set "ZERVIXO_LICENSE_PATH='.$licensePath.'" && ' : 'set "ZERVIXO_LICENSE_PATH=" && ')
+        .($keyPath !== '' ? 'set "ZERVIXO_KEY_PATH='.$keyPath.'" && ' : 'set "ZERVIXO_KEY_PATH=" && ');
     // -n plus explicit extension_dir/extension flags: Herd's php.bat/php.exe
     // wrapper otherwise silently swallows -d zend_extension=... on its own.
     $cmd = $env.escapeshellarg(PHP_BINARY)
         .' -n -d extension_dir='.escapeshellarg($extDir)
         .' -d extension=php_sodium.dll -d extension=php_openssl.dll'
         .' -d zend_extension='.escapeshellarg($tmp.'/zx_loader.dll')
-        .' '.escapeshellarg($tmp.'/app/hello.php').' 2>&1';
+        .' '.escapeshellarg($script ?? $tmp.'/app/hello.php').' 2>&1';
     $output = shell_exec('cmd /c "'.$cmd.'"');
 
     return [(string) $output];
@@ -144,17 +155,33 @@ $check(str_contains($out, 'no valid license'), 'wrong-machine license: refused')
 [$out] = $run(null);
 $check(str_contains($out, 'no valid license'), 'no license file: refused');
 
+[$out] = $run($validLic, $tmp.'/does-not-exist.key');
+$check(str_contains($out, 'no valid license'), 'valid license but missing key file: refused');
+
+$corruptKeyFile = $tmp.'/corrupt.key';
+$keyBytes = file_get_contents($keyFile);
+$keyBytes[40] = chr(ord($keyBytes[40]) ^ 0xFF);
+file_put_contents($corruptKeyFile, $keyBytes);
+[$out] = $run($validLic, $corruptKeyFile);
+$check(str_contains($out, 'no valid license'), 'valid license but corrupted key file: refused');
+
 copy($tmp.'/app/hello.php', $tmp.'/app/corrupt.php');
 $bytes = file_get_contents($tmp.'/app/corrupt.php');
 $bytes[40] = chr(ord($bytes[40]) ^ 0xFF);
 file_put_contents($tmp.'/app/corrupt.php', $bytes);
-$cmd = 'set "ZERVIXO_LICENSE_PATH='.$validLic.'" && '.escapeshellarg(PHP_BINARY)
-    .' -n -d extension_dir='.escapeshellarg($extDir)
-    .' -d extension=php_sodium.dll -d extension=php_openssl.dll'
-    .' -d zend_extension='.escapeshellarg($tmp.'/zx_loader.dll')
-    .' '.escapeshellarg($tmp.'/app/corrupt.php').' 2>&1';
-$out = (string) shell_exec('cmd /c "'.$cmd.'"');
+[$out] = $run($validLic, null, $tmp.'/app/corrupt.php');
 $check(str_contains($out, 'corrupted'), 'corrupted ciphertext: refused');
+
+// ---- the envelope-encryption promise: re-wrapping (a second install, or
+// reissuing the key file after it's lost) never touches app/hello.php - the
+// same already-encrypted file still decrypts fine with a brand new wrap. ----
+
+$secondKeyFile = $tmp.'/second-install.key';
+shell_exec(escapeshellarg(PHP_BINARY).' '.escapeshellarg($loaderDir.'/wrap_key.php').' '
+    .escapeshellarg($tmp.'/release-key.bin.bak').' '.escapeshellarg($secondKeyFile).' '.escapeshellarg($fingerprint));
+$check(is_file($secondKeyFile) && filesize($secondKeyFile) === 64, 'content key re-wrapped from backup release key');
+[$out] = $run($validLic, $secondKeyFile);
+$check($out === $baseline, 'same untouched app file decrypts fine under the fresh wrap (no per-update re-encryption)');
 
 // ---- cleanup ----------------------------------------------------------------
 

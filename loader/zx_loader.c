@@ -7,6 +7,15 @@
  * unchanged. Decryption only runs once a genuine, machine-matching license
  * is found - otherwise protected files refuse to run at all.
  *
+ * Key handling is envelope encryption, same shape as any KMS: every ZXP1
+ * file in a release is encrypted with ONE release-wide "content key" -
+ * identical in every customer's copy, so a later update ships the same
+ * files to everyone, no per-customer re-encryption. What differs per
+ * customer is a tiny separate file (ZXK1, see zx_unwrap_content_key) that
+ * holds that content key WRAPPED (itself encrypted) under a key derived
+ * from that one machine's fingerprint. The loader only ever unwraps it in
+ * memory, never writes the unwrapped content key to disk.
+ *
  * This is OBFUSCATION-GRADE PROTECTION, not a commercial-strength encoder:
  * it stops casual copying and reading on disk; a determined reverse
  * engineer with full admin access to the machine and tools like a kernel
@@ -42,6 +51,13 @@ ZEND_EXTENSION();
 #define ZX_NONCE_LEN 12
 #define ZX_TAG_LEN 16
 #define ZX_KEY_LEN 32
+
+/* The wrapped-content-key file: "ZXK1" + nonce(12) + tag(16) + the content
+ * key itself encrypted (32 bytes in, 32 bytes out for AES-GCM) = 64 bytes,
+ * always exactly this size. Written once, by wrap_key.php, during install. */
+#define ZX_WRAP_MAGIC "ZXK1"
+#define ZX_WRAP_MAGIC_LEN 4
+#define ZX_WRAP_FILE_LEN (ZX_WRAP_MAGIC_LEN + ZX_NONCE_LEN + ZX_TAG_LEN + ZX_KEY_LEN)
 
 /* ---- textbook SHA-256 (public domain shape), used only to mix the
  * embedded release key with this machine's fingerprint into one key that
@@ -184,6 +200,9 @@ static int zx_base64_decode_into(const char *b64, size_t b64_len, zend_string **
 	return 1;
 }
 
+static zend_string *zx_decrypt(const unsigned char *nonce, const unsigned char *tag,
+		const char *ciphertext, size_t ciphertext_len, const unsigned char *key);
+
 static int zx_json_decode_into(zend_string *json, zval *out)
 {
 	zval func, args[2];
@@ -203,18 +222,65 @@ static int zx_json_decode_into(zend_string *json, zval *out)
 	return Z_TYPE_P(out) == IS_ARRAY;
 }
 
+/* zx_decrypt() needs a key before it can be used, so this cannot reuse it
+ * directly - it computes the WRAPPING key (sha256(release_key||fingerprint),
+ * same derivation wrap_key.php used at install time) into a local buffer,
+ * uses that only to decrypt the small ZXK1 file, and only writes the result
+ * (the actual content key, the same one in every customer's copy) into
+ * zx_derived_key. A copy of the app files on a machine with a different
+ * fingerprint has nothing that unwraps correctly for it, independently of
+ * whether the license file itself is also present and otherwise valid. */
+static int zx_unwrap_content_key(const unsigned char fingerprint[32])
+{
+	const char *path;
+	FILE *fp;
+	unsigned char blob[ZX_WRAP_FILE_LEN];
+	unsigned char wrap_key[ZX_KEY_LEN];
+	zend_string *content_key;
+	int ok;
+
+	path = getenv("ZERVIXO_KEY_PATH");
+	if (!path || !*path) {
+		path = "storage/app/license/zervixo.key";
+	}
+
+	fp = fopen(path, "rb");
+	if (!fp) {
+		return 0;
+	}
+	if (fread(blob, 1, sizeof(blob), fp) != sizeof(blob)) {
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+
+	if (memcmp(blob, ZX_WRAP_MAGIC, ZX_WRAP_MAGIC_LEN) != 0) {
+		return 0;
+	}
+
+	zx_release_key(wrap_key);
+	zx_sha256_keyed(fingerprint, wrap_key);
+
+	content_key = zx_decrypt(blob + ZX_WRAP_MAGIC_LEN, blob + ZX_WRAP_MAGIC_LEN + ZX_NONCE_LEN,
+			(const char *) (blob + ZX_WRAP_MAGIC_LEN + ZX_NONCE_LEN + ZX_TAG_LEN), ZX_KEY_LEN, wrap_key);
+	memset(wrap_key, 0, sizeof(wrap_key));
+
+	ok = (content_key != NULL && ZSTR_LEN(content_key) == ZX_KEY_LEN);
+	if (ok) {
+		memcpy(zx_derived_key, ZSTR_VAL(content_key), ZX_KEY_LEN);
+	}
+	if (content_key) {
+		memset(ZSTR_VAL(content_key), 0, ZSTR_LEN(content_key));
+		zend_string_release(content_key);
+	}
+	return ok;
+}
+
 /* True only for a license file whose signature verifies against one of our
  * trusted keys AND whose fingerprint matches this machine. The same two
  * checks App\Core\Licensing\InstalledLicense performs in PHP; done here too
  * so a protected file never decrypts on the wrong machine or an altered
- * license, independently of the application layer.
- *
- * Once verified, the fingerprint is mixed into zx_derived_key exactly as
- * reencrypt.php did at install time (sha256(release_key || fingerprint)),
- * so the key this process actually decrypts with only exists on a machine
- * that both installed correctly AND holds a genuine, matching license -
- * a copy of the files elsewhere is wrong-keyed before the license is even
- * checked there. */
+ * license, independently of the application layer. */
 static int zx_license_is_valid(void)
 {
 	const char *path;
@@ -336,10 +402,7 @@ static int zx_license_is_valid(void)
 				for (j = 0; j < 32; j++) {
 					snprintf(hex + j * 2, 3, "%02x", fingerprint[j]);
 				}
-				ok = (strcmp(hex, Z_STRVAL_P(fp_z)) == 0);
-				if (ok) {
-					zx_sha256_keyed(fingerprint, zx_derived_key);
-				}
+				ok = (strcmp(hex, Z_STRVAL_P(fp_z)) == 0) && zx_unwrap_content_key(fingerprint);
 			}
 			zval_ptr_dtor(&decoded);
 		}
@@ -351,7 +414,7 @@ static int zx_license_is_valid(void)
 }
 
 static zend_string *zx_decrypt(const unsigned char *nonce, const unsigned char *tag,
-		const char *ciphertext, size_t ciphertext_len)
+		const char *ciphertext, size_t ciphertext_len, const unsigned char *key)
 {
 	zval func, retval, args[6];
 	zend_string *result = NULL;
@@ -360,7 +423,7 @@ static zend_string *zx_decrypt(const unsigned char *nonce, const unsigned char *
 	ZVAL_STRING(&func, "openssl_decrypt");
 	ZVAL_STRINGL(&args[0], ciphertext, ciphertext_len);
 	ZVAL_STRING(&args[1], "aes-256-gcm");
-	ZVAL_STRINGL(&args[2], (const char *) zx_derived_key, ZX_KEY_LEN);
+	ZVAL_STRINGL(&args[2], (const char *) key, ZX_KEY_LEN);
 	ZVAL_LONG(&args[3], 1 /* OPENSSL_RAW_DATA */);
 	ZVAL_STRINGL(&args[4], (const char *) nonce, ZX_NONCE_LEN);
 	ZVAL_STRINGL(&args[5], (const char *) tag, ZX_TAG_LEN);
@@ -459,7 +522,7 @@ static zend_op_array *zx_compile_file(zend_file_handle *file_handle, int type)
 			return NULL;
 		}
 
-		plaintext = zx_decrypt(nonce, tag, ciphertext, read_bytes);
+		plaintext = zx_decrypt(nonce, tag, ciphertext, read_bytes, zx_derived_key);
 		memset(ciphertext, 0, (size_t) remaining);
 		free(ciphertext);
 
@@ -529,12 +592,11 @@ static void zx_shutdown(zend_extension *extension)
 static void zx_activate(void)
 {
 	zx_license_checked = 0;
-	/* zx_derived_key may already hold a PREVIOUS request's derived key (it
-	 * is overwritten in place by zx_sha256_keyed). Re-checking the license
-	 * every request means re-deriving it every request too, and that must
-	 * start from the raw release key each time - mixing the fingerprint into
-	 * an already-derived key instead of the release key would silently
-	 * produce a different, wrong AES key from the second request onward. */
+	/* zx_derived_key may already hold a PREVIOUS request's unwrapped content
+	 * key. It is only ever used after zx_license_ok is set, and that always
+	 * happens through a fresh zx_unwrap_content_key() call this request (or
+	 * not at all) - so this reset is defence in depth, not load-bearing: no
+	 * request can read a stale content key left over from an earlier one. */
 	zx_release_key(zx_derived_key);
 }
 
