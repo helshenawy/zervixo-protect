@@ -8,8 +8,11 @@
   24.04 (PHP 8.3.6, php-dev + build-essential): built, encrypted a fixture,
   wrapped the content key for that machine's real fingerprint, and ran it -
   valid license succeeds, tampered file / no license / wrong machine all
-  refuse cleanly. `loader/test/run.php` is Windows-only (drives `build.bat`);
-  no automated Linux test harness yet, this round was done by hand.
+  refuse cleanly. `loader/test/run.php` is Windows-only (drives `build.bat`).
+- `loader/test/run-linux.php`: the Linux counterpart to `run.php` - drives
+  `build.sh` and `/etc/machine-id` instead of `build.bat` and the registry,
+  same 17 checks. Run with `php loader/test/run-linux.php`. Verified passing
+  on the same WSL2 Ubuntu 24.04 environment above.
 - Fixed a real crash: an invalid-length trusted public key (the unfilled
   `@@TRUSTED_KEYS@@` placeholder decodes to one) made
   `sodium_crypto_sign_verify_detached()` throw an uncaught `SodiumException`
