@@ -1,6 +1,23 @@
 # Changelog
 
 ## loader (unreleased)
+- Linux build (`build.sh`, gcc + php-config - no phpize needed). Ported the
+  three platform-specific pieces (monotonic clock, wall clock, machine
+  fingerprint from `/etc/machine-id`) behind `#ifdef PHP_WIN32`; everything
+  else was already portable. Manually verified end-to-end on WSL2 Ubuntu
+  24.04 (PHP 8.3.6, php-dev + build-essential): built, encrypted a fixture,
+  wrapped the content key for that machine's real fingerprint, and ran it -
+  valid license succeeds, tampered file / no license / wrong machine all
+  refuse cleanly. `loader/test/run.php` is Windows-only (drives `build.bat`);
+  no automated Linux test harness yet, this round was done by hand.
+- Fixed a real crash: an invalid-length trusted public key (the unfilled
+  `@@TRUSTED_KEYS@@` placeholder decodes to one) made
+  `sodium_crypto_sign_verify_detached()` throw an uncaught `SodiumException`
+  instead of returning false, which surfaced as an engine fatal on every
+  build that has not yet had a real key injected - not just a future
+  corruption. Found by hand while testing the Linux build; also applies to
+  Windows (same code path) and is now fixed there too. Length-checked before
+  calling it; `loader/test/run.php` still passes 17/17 afterward.
 - License check now runs once per request (was once per worker process -
   wrong under PHP-FPM/Swoole), with a monotonic TTL as a second safety net.
 - Optional license expiry (`expires_at`, signed, part of the license payload).

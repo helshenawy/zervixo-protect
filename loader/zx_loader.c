@@ -36,6 +36,8 @@
 #include <ctype.h>
 #ifdef PHP_WIN32
 #include <windows.h>
+#else
+#include <time.h>
 #endif
 
 /* Missing from this PHP's Windows headers for a build outside php-src's own
@@ -83,16 +85,29 @@ static const char *zx_trusted_keys[] = {
 /* Re-checked at the start of every request via zx_activate() below - this
  * TTL is only a second layer, for a single very long-lived request (a CLI
  * queue worker that never returns, for example) where no new request ever
- * arrives to trigger that reset. Measured with GetTickCount64() rather than
- * time(): it is monotonic and immune to the wall clock being turned back,
- * which anyone with admin rights on the machine can otherwise do trivially. */
+ * arrives to trigger that reset. Measured with zx_monotonic_ms() rather
+ * than wall-clock time: it is immune to the clock being turned back, which
+ * anyone with admin rights on the machine can otherwise do trivially. */
 #define ZX_LICENSE_RECHECK_MS (60 * 1000)
 
 static zend_op_array *(*zx_original_compile_file)(zend_file_handle *file_handle, int type);
 static int zx_license_checked = 0;
 static int zx_license_ok = 0;
-static ULONGLONG zx_license_checked_at = 0;
+static uint64_t zx_license_checked_at = 0;
 static unsigned char zx_derived_key[ZX_KEY_LEN];
+
+/* A monotonic millisecond counter, immune to the wall clock being turned
+ * back - see ZX_LICENSE_RECHECK_MS above for why that matters here. */
+static uint64_t zx_monotonic_ms(void)
+{
+#ifdef PHP_WIN32
+	return (uint64_t) GetTickCount64();
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000ULL + (uint64_t) (ts.tv_nsec / 1000000L);
+#endif
+}
 
 static void zx_release_key(unsigned char out[32])
 {
@@ -124,7 +139,7 @@ static zend_long zx_wall_clock_now(void)
 	/* 100ns ticks since 1601-01-01 -> seconds since 1970-01-01. */
 	return (zend_long) ((uli.QuadPart - 116444736000000000ULL) / 10000000ULL);
 #else
-	return 0;
+	return (zend_long) time(NULL);
 #endif
 }
 
@@ -173,8 +188,45 @@ static int zx_machine_fingerprint(unsigned char out[32])
 	zx_sha256((const unsigned char *) input, (size_t) len, out);
 	return 1;
 #else
-	(void) out;
-	return 0;
+	/* Same source as App\Core\Licensing\MachineFingerprint's Linux branch:
+	 * is_readable('/etc/machine-id') ? trim(file_get_contents(...)) : ''.
+	 * No case change here - unlike the Windows registry value, this file's
+	 * own convention is already lower-case hex, and PHP's branch for this
+	 * path does not call strtolower(). */
+	FILE *fp;
+	char id[128];
+	size_t read_bytes;
+	size_t start, end;
+	char input[160];
+	int len;
+
+	fp = fopen("/etc/machine-id", "rb");
+	if (!fp) {
+		return 0;
+	}
+	read_bytes = fread(id, 1, sizeof(id) - 1, fp);
+	fclose(fp);
+	id[read_bytes] = '\0';
+
+	start = 0;
+	while (start < read_bytes && isspace((unsigned char) id[start])) {
+		start++;
+	}
+	end = read_bytes;
+	while (end > start && isspace((unsigned char) id[end - 1])) {
+		end--;
+	}
+	if (end <= start) {
+		return 0;
+	}
+
+	len = snprintf(input, sizeof(input), "zervixo|%.*s", (int) (end - start), id + start);
+	if (len <= 0 || (size_t) len >= sizeof(input)) {
+		return 0;
+	}
+
+	zx_sha256((const unsigned char *) input, (size_t) len, out);
+	return 1;
 #endif
 }
 
@@ -347,6 +399,18 @@ static int zx_license_is_valid(void)
 			continue;
 		}
 
+		/* sodium_crypto_sign_verify_detached() throws a SodiumException
+		 * (not a return value) for a wrong-length key - fatal otherwise,
+		 * since an uncaught exception from an internal function called
+		 * this way surfaces as a crash, not a clean "false". The unfilled
+		 * build placeholder decodes to some short, wrong-length garbage,
+		 * so this path is exercised on every build that has not yet had a
+		 * real key injected, not only a future corruption. */
+		if (ZSTR_LEN(key_raw) != 32) {
+			zend_string_release(key_raw);
+			continue;
+		}
+
 		ZVAL_STRING(&func, "sodium_crypto_sign_verify_detached");
 		ZVAL_STR_COPY(&args[0], signature);
 		ZVAL_STR_COPY(&args[1], payload);
@@ -465,9 +529,9 @@ static zend_op_array *zx_compile_file(zend_file_handle *file_handle, int type)
 		return zx_original_compile_file(file_handle, type);
 	}
 
-	if (!zx_license_checked || (GetTickCount64() - zx_license_checked_at) >= ZX_LICENSE_RECHECK_MS) {
+	if (!zx_license_checked || (zx_monotonic_ms() - zx_license_checked_at) >= ZX_LICENSE_RECHECK_MS) {
 		zx_license_checked = 1;
-		zx_license_checked_at = GetTickCount64();
+		zx_license_checked_at = zx_monotonic_ms();
 		/* Ordinary production hygiene, the same advice every PHP deployment
 		 * guide gives for a live server: a step debugger has no place here,
 		 * since it can show a breakpoint's local variables - including the

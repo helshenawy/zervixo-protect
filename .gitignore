@@ -3,11 +3,13 @@
 # to verify. Re-run those steps instead of committing these.
 /toolchain/
 
-# Build output of loader/build.bat - reproducible from zx_loader.c.
+# Build output of loader/build.bat (Windows) and loader/build.sh (Linux) -
+# reproducible from zx_loader.c.
 /loader/*.dll
 /loader/*.obj
 /loader/*.lib
 /loader/*.exp
+/loader/*.so
 
 # Per-build secret key material. Never commit a real one; this is also
 # where any throw-away test key from generate_key.php/inject-test-key.php
