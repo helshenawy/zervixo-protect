@@ -8,7 +8,8 @@ A PHP source **obfuscator**. It is **not encryption**: the output is still PHP t
 php protect.php <folder>                 # in place
 php protect.php <source> <new-output>    # a copy
 php protect.php --help
-php tests/run.php                        # self-test
+php tests/run.php                        # self-test (the obfuscator)
+php loader/test/run.php                  # self-test (the loader - needs the VS Build Tools toolchain)
 ```
 
 ## ماذا تفعل / What it does
@@ -33,8 +34,14 @@ Anything that reaches variables by name (`compact`, `extract`, `get_defined_vars
 
 **يحتاج لكل إصدار:** `generate_key.php` (مفتاح جديد)، حقن المفتاح العام الحقيقي بدل `@@TRUSTED_KEYS@@`، `build.bat`، `encrypt.php` على النسخة المبنية.
 
+**اتعمل فيه، وأكيد:**
+- الترخيص بيتفحص لكل request (مش مرة واحدة لعمر الـworker)، مع طبقة أمان إضافية بـtick counter (مش ساعة الجهاز، عشان محدش يلاعب بيها).
+- دعم انتهاء صلاحية الترخيص (`expires_at`) — مفيد لتراخيص تجريبية/subscriptions، وموقّع فمحدش يعدّله.
+- فيه فحص دفاعي: لو مفتاح الإصدار داخل الـDLL طلع صفر بالغلط (بناء ناقص)، الـLoader يرفض يشتغل بدل ما يشفّر بمفتاح معروف للكل.
+- الأوبفسكيتور (`protect.php`) اتجرّب فعليًا على مكتبة PHP حقيقية متعددة الملفات (271 ملف، nikic/php-parser) — مش بس ملف تجريبي واحد. النتيجة طابقت الأصل 100% (نفس الـAST ونفس الناتج) بـ/بدون `--strings`.
+
 **حدود معروفة، بصراحة:**
 - مفتاح الإصدار نفسه داخل ملف الـLoader، مقسّم بـXOR بس — ده يصعّب فحص سريع، ومش يمنع تحليل فعلي للملف.
-- مفيش anti-debug متقدم، فيه بس فحص إن Xdebug ما يكونش شغال.
+- مفيش anti-debug متقدم، فيه بس فحص إن Xdebug ما يكونش شغال. مفيش virtualization ولا تشفير bytecode زي ionCube — ده قرار مقصود، مش حد تقني.
 - `reencrypt.php` لازم يتربط بـ`local:install` في مستودع زيرفيكسو نفسه — ده لسه مش متكامل.
-- مجرَّب على PHP 8.4 وويندوز بس، وعلى ملف واحد بسيط. لسه محتاج تجربة على نسخة زيرفيكسو كاملة.
+- الـLoader نفسه (التشفير/الترخيص) لسه مجرَّب على ملف اختباري واحد بس، مش على مشروع كامل حقيقي.

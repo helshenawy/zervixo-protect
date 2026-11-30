@@ -1,6 +1,10 @@
 @echo off
 setlocal
 set ROOT=%~dp0
+rem cl.exe/link.exe drop .obj/.lib/.exp next to the CALLER's current
+rem directory unless we are standing in ROOT ourselves - matters once this
+rem is invoked from somewhere else (loader/test/run.php, a CI job, ...).
+cd /d "%ROOT%"
 set DEVEL=D:\zervixo-protect\toolchain\devel\php-8.4.28-devel-vs17-x64
 set VCVARS="C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 

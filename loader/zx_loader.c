@@ -64,9 +64,18 @@ static const char *zx_trusted_keys[] = {
 	NULL
 };
 
+/* Re-checked at the start of every request via zx_activate() below - this
+ * TTL is only a second layer, for a single very long-lived request (a CLI
+ * queue worker that never returns, for example) where no new request ever
+ * arrives to trigger that reset. Measured with GetTickCount64() rather than
+ * time(): it is monotonic and immune to the wall clock being turned back,
+ * which anyone with admin rights on the machine can otherwise do trivially. */
+#define ZX_LICENSE_RECHECK_MS (60 * 1000)
+
 static zend_op_array *(*zx_original_compile_file)(zend_file_handle *file_handle, int type);
 static int zx_license_checked = 0;
 static int zx_license_ok = 0;
+static ULONGLONG zx_license_checked_at = 0;
 static unsigned char zx_derived_key[ZX_KEY_LEN];
 
 static void zx_release_key(unsigned char out[32])
@@ -78,6 +87,29 @@ static void zx_release_key(unsigned char out[32])
 		out[16 + i] = zx_key_part2[i] ^ zx_key_mask[16 + i];
 		out[24 + i] = zx_key_part3[i] ^ zx_key_mask[24 + i];
 	}
+}
+
+/* Current wall-clock Unix time, for license "expires_at" only - this one
+ * needs real calendar time, not the monotonic GetTickCount64() the recheck
+ * interval uses. Computed from GetSystemTimeAsFileTime() instead of the
+ * CRT's time(): PHP's own win32/time.h sits ahead of the real one on this
+ * build's include path and guards itself with the same macro the real
+ * header would, so its "#include <time.h>" is a no-op the second time and
+ * time()'s prototype never actually arrives - avoiding it here avoids an
+ * implicit-declaration warning for a path that still happened to work. */
+static zend_long zx_wall_clock_now(void)
+{
+#ifdef PHP_WIN32
+	FILETIME ft;
+	ULARGE_INTEGER uli;
+	GetSystemTimeAsFileTime(&ft);
+	uli.LowPart = ft.dwLowDateTime;
+	uli.HighPart = ft.dwHighDateTime;
+	/* 100ns ticks since 1601-01-01 -> seconds since 1970-01-01. */
+	return (zend_long) ((uli.QuadPart - 116444736000000000ULL) / 10000000ULL);
+#else
+	return 0;
+#endif
 }
 
 /* Reads HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid, the same source
@@ -274,11 +306,29 @@ static int zx_license_is_valid(void)
 	if (ok) {
 		zval decoded;
 		unsigned char fingerprint[32];
-		zval *fp_z;
+		zval *fp_z, *exp_z;
 
 		ok = 0;
 		if (zx_json_decode_into(payload, &decoded)) {
 			fp_z = zend_hash_str_find(Z_ARRVAL(decoded), "fingerprint", sizeof("fingerprint") - 1);
+			exp_z = zend_hash_str_find(Z_ARRVAL(decoded), "expires_at", sizeof("expires_at") - 1);
+
+			/* "expires_at" (unix timestamp, seconds) is optional: a license
+			 * with none of this field never expires. One signed by us can
+			 * always carry it, so a time-limited (subscription/trial) license
+			 * is just a different payload, not a different code path - the
+			 * signature still covers it, so a customer cannot edit it in. */
+			if (exp_z && (Z_TYPE_P(exp_z) == IS_LONG || Z_TYPE_P(exp_z) == IS_DOUBLE)) {
+				zend_long expires_at = (Z_TYPE_P(exp_z) == IS_LONG) ? Z_LVAL_P(exp_z) : (zend_long) Z_DVAL_P(exp_z);
+
+				if (zx_wall_clock_now() >= expires_at) {
+					zval_ptr_dtor(&decoded);
+					zend_string_release(payload);
+					zend_string_release(signature);
+					return 0;
+				}
+			}
+
 			if (fp_z && Z_TYPE_P(fp_z) == IS_STRING && Z_STRLEN_P(fp_z) == 64
 					&& zx_machine_fingerprint(fingerprint)) {
 				char hex[65];
@@ -352,8 +402,9 @@ static zend_op_array *zx_compile_file(zend_file_handle *file_handle, int type)
 		return zx_original_compile_file(file_handle, type);
 	}
 
-	if (!zx_license_checked) {
+	if (!zx_license_checked || (GetTickCount64() - zx_license_checked_at) >= ZX_LICENSE_RECHECK_MS) {
 		zx_license_checked = 1;
+		zx_license_checked_at = GetTickCount64();
 		/* Ordinary production hygiene, the same advice every PHP deployment
 		 * guide gives for a live server: a step debugger has no place here,
 		 * since it can show a breakpoint's local variables - including the
@@ -429,8 +480,28 @@ static zend_op_array *zx_compile_file(zend_file_handle *file_handle, int type)
 
 static int zx_startup(zend_extension *extension)
 {
+	int i;
+	int all_zero = 1;
+
 	(void) extension;
 	zx_release_key(zx_derived_key); /* overwritten once a valid license is seen */
+
+	/* zx_key.h is required to exist (build.bat checks that), but nothing
+	 * stops it holding an all-zero key - from a build script bug, or a
+	 * placeholder nobody filled in. An all-zero key is not a real secret,
+	 * so refuse to start rather than silently decrypt every release with
+	 * one everybody effectively already knows. */
+	for (i = 0; i < ZX_KEY_LEN; i++) {
+		if (zx_derived_key[i] != 0) {
+			all_zero = 0;
+			break;
+		}
+	}
+	if (all_zero) {
+		zend_error_noreturn(E_ERROR, "Zervixo: the embedded release key is all zero bytes; this build is misconfigured.");
+		return FAILURE;
+	}
+
 	zx_original_compile_file = zend_compile_file;
 	zend_compile_file = zx_compile_file;
 	return SUCCESS;
@@ -439,6 +510,32 @@ static int zx_startup(zend_extension *extension)
 static void zx_shutdown(zend_extension *extension)
 {
 	(void) extension;
+	/* Nothing sensitive to wipe here: zx_derived_key is reset from the
+	 * embedded release key at the start of every request by zx_activate()
+	 * regardless of what it held before, so there is no residual secret
+	 * this process is the last holder of. */
+	memset(zx_derived_key, 0, sizeof(zx_derived_key));
+}
+
+/* Under php-cli this runs once anyway, so nothing changes there. Under a
+ * persistent runtime (PHP-FPM, Swoole, RoadRunner) the worker PROCESS lives
+ * across many requests, but zx_license_checked/zx_license_ok are process-wide
+ * statics - without this, the very first request a worker ever serves would
+ * decide its license status for that worker's entire remaining lifetime:
+ * a license installed, renewed, or revoked after that first check would be
+ * invisible to it until the worker restarts. Resetting the flag here makes
+ * every request re-check, which is what "no valid license -> refuse" and
+ * "license now valid -> allow" both need to actually hold per-request. */
+static void zx_activate(void)
+{
+	zx_license_checked = 0;
+	/* zx_derived_key may already hold a PREVIOUS request's derived key (it
+	 * is overwritten in place by zx_sha256_keyed). Re-checking the license
+	 * every request means re-deriving it every request too, and that must
+	 * start from the raw release key each time - mixing the fingerprint into
+	 * an already-derived key instead of the release key would silently
+	 * produce a different, wrong AES key from the second request onward. */
+	zx_release_key(zx_derived_key);
 }
 
 ZEND_DLEXPORT zend_extension zend_extension_entry = {
@@ -449,7 +546,7 @@ ZEND_DLEXPORT zend_extension zend_extension_entry = {
 	"Copyright (c) Zervixo",
 	zx_startup,
 	zx_shutdown,
-	NULL, /* activate */
+	zx_activate,
 	NULL, /* deactivate */
 	NULL, /* message handler */
 	NULL, /* op_array handler */
