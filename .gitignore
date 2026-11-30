@@ -1,0 +1,19 @@
+# Downloaded third-party toolchain (PHP devel pack, VS Build Tools bootstrapper).
+# Not ours to redistribute; see README for the download URLs and the hash
+# to verify. Re-run those steps instead of committing these.
+/toolchain/
+
+# Build output of loader/build.bat - reproducible from zx_loader.c.
+/loader/*.dll
+/loader/*.obj
+/loader/*.lib
+/loader/*.exp
+
+# Per-build secret key material. Never commit a real one; this is also
+# where any throw-away test key from generate_key.php/inject-test-key.php
+# ends up.
+/loader/zx_key.h
+/loader/release-key.bin
+/loader/*.lic
+/loader/test/out.txt
+/loader/test/err.txt

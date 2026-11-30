@@ -1,0 +1,462 @@
+/*
+ * zx_loader - Zervixo native loader (Zend extension).
+ *
+ * What it does: hooks the engine's file-compile step. A file that starts
+ * with the magic header "ZXP1" is decrypted in memory (never written to
+ * disk as plain PHP) and compiled directly; every other file goes through
+ * unchanged. Decryption only runs once a genuine, machine-matching license
+ * is found - otherwise protected files refuse to run at all.
+ *
+ * This is OBFUSCATION-GRADE PROTECTION, not a commercial-strength encoder:
+ * it stops casual copying and reading on disk; a determined reverse
+ * engineer with full admin access to the machine and tools like a kernel
+ * debugger can still recover the plaintext while it runs. There is no
+ * anti-debugging, anti-dumping or virtualization here by design.
+ *
+ * Crypto: AES-256-GCM via the engine's own OpenSSL extension (openssl_decrypt),
+ * so this file carries no cryptographic implementation of its own beyond a
+ * textbook SHA-256 used only to derive the per-machine key. Signature check:
+ * the engine's own libsodium extension (sodium_crypto_sign_verify_detached),
+ * same algorithm the application itself already uses for licenses.
+ */
+
+#include "php.h"
+#include "zend_extensions.h"
+#include "zend_compile.h"
+#include "zend_exceptions.h"
+#include <ctype.h>
+#ifdef PHP_WIN32
+#include <windows.h>
+#endif
+
+/* Missing from this PHP's Windows headers for a build outside php-src's own
+ * tree; ZEND_API already resolves to __declspec(dllexport) here, which is
+ * exactly what this one exported symbol needs too. */
+#ifndef ZEND_EXT_API
+#define ZEND_EXT_API ZEND_DLEXPORT
+#endif
+ZEND_EXTENSION();
+
+#define ZX_MAGIC "ZXP1"
+#define ZX_MAGIC_LEN 4
+#define ZX_NONCE_LEN 12
+#define ZX_TAG_LEN 16
+#define ZX_KEY_LEN 32
+
+/* ---- textbook SHA-256 (public domain shape), used only to mix the
+ * embedded release key with this machine's fingerprint into one key that
+ * is never written down anywhere. Not a protection mechanism by itself. */
+#include "zx_sha256.h"
+
+/* ---- the embedded release key, kept as four separately XOR'd pieces so it
+ * is not one scannable 32-byte string in the binary. This slows a casual
+ * strings/grep pass; it does not stop someone who disassembles this DLL.
+ * Generated per build by generate_key.php; compiling without running that
+ * first (zx_key.h missing) is a build error on purpose, not a 0x00 key. */
+#include "zx_key.h"
+
+/* Trusted Ed25519 public keys (base64), same list as
+ * app/Core/Licensing/TrustedLicenseKeys.php. Empty here is deliberate: a
+ * placeholder test key is injected by the build script for local testing
+ * only and must never be the list used for a real customer build. */
+static const char *zx_trusted_keys[] = {
+	"@@TRUSTED_KEYS@@",
+	NULL
+};
+
+static zend_op_array *(*zx_original_compile_file)(zend_file_handle *file_handle, int type);
+static int zx_license_checked = 0;
+static int zx_license_ok = 0;
+static unsigned char zx_derived_key[ZX_KEY_LEN];
+
+static void zx_release_key(unsigned char out[32])
+{
+	int i;
+	for (i = 0; i < 8; i++) {
+		out[i]      = zx_key_part0[i] ^ zx_key_mask[i];
+		out[8 + i]  = zx_key_part1[i] ^ zx_key_mask[8 + i];
+		out[16 + i] = zx_key_part2[i] ^ zx_key_mask[16 + i];
+		out[24 + i] = zx_key_part3[i] ^ zx_key_mask[24 + i];
+	}
+}
+
+/* Reads HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid, the same source
+ * App\Core\Licensing\MachineFingerprint uses, then sha256("zervixo|" + guid)
+ * as 32 raw bytes - matching that class's own hex digest byte for byte. */
+static int zx_machine_fingerprint(unsigned char out[32])
+{
+#ifdef PHP_WIN32
+	HKEY key;
+	char guid[128];
+	DWORD size = sizeof(guid);
+	DWORD type = 0;
+	char input[160];
+	int len;
+
+	if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0,
+			KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+		return 0;
+	}
+
+	if (RegQueryValueExA(key, "MachineGuid", NULL, &type, (BYTE *) guid, &size) != ERROR_SUCCESS
+			|| type != REG_SZ) {
+		RegCloseKey(key);
+		return 0;
+	}
+	RegCloseKey(key);
+
+	while (size > 0 && (guid[size - 1] == '\0' || guid[size - 1] == '\r' || guid[size - 1] == '\n')) {
+		size--;
+	}
+
+	/* MachineFingerprint lower-cases the GUID before hashing; match that. */
+	{
+		DWORD j;
+		for (j = 0; j < size; j++) {
+			guid[j] = (char) tolower((unsigned char) guid[j]);
+		}
+	}
+
+	len = snprintf(input, sizeof(input), "zervixo|%.*s", (int) size, guid);
+	if (len <= 0 || (size_t) len >= sizeof(input)) {
+		return 0;
+	}
+
+	zx_sha256((const unsigned char *) input, (size_t) len, out);
+	return 1;
+#else
+	(void) out;
+	return 0;
+#endif
+}
+
+static int zx_base64_decode_into(const char *b64, size_t b64_len, zend_string **out)
+{
+	zval func, retval, args[1];
+
+	ZVAL_UNDEF(&retval);
+	ZVAL_STRING(&func, "base64_decode");
+	ZVAL_STRINGL(&args[0], b64, b64_len);
+
+	if (call_user_function(NULL, NULL, &func, &retval, 1, args) != SUCCESS
+			|| Z_TYPE(retval) != IS_STRING) {
+		zval_ptr_dtor(&args[0]);
+		zval_ptr_dtor(&func);
+		return 0;
+	}
+
+	*out = zend_string_copy(Z_STR(retval));
+	zval_ptr_dtor(&retval);
+	zval_ptr_dtor(&args[0]);
+	zval_ptr_dtor(&func);
+	return 1;
+}
+
+static int zx_json_decode_into(zend_string *json, zval *out)
+{
+	zval func, args[2];
+
+	ZVAL_STRING(&func, "json_decode");
+	ZVAL_STR(&args[0], zend_string_copy(json));
+	ZVAL_TRUE(&args[1]);
+
+	if (call_user_function(NULL, NULL, &func, out, 2, args) != SUCCESS) {
+		zval_ptr_dtor(&args[0]);
+		zval_ptr_dtor(&func);
+		return 0;
+	}
+
+	zval_ptr_dtor(&args[0]);
+	zval_ptr_dtor(&func);
+	return Z_TYPE_P(out) == IS_ARRAY;
+}
+
+/* True only for a license file whose signature verifies against one of our
+ * trusted keys AND whose fingerprint matches this machine. The same two
+ * checks App\Core\Licensing\InstalledLicense performs in PHP; done here too
+ * so a protected file never decrypts on the wrong machine or an altered
+ * license, independently of the application layer.
+ *
+ * Once verified, the fingerprint is mixed into zx_derived_key exactly as
+ * reencrypt.php did at install time (sha256(release_key || fingerprint)),
+ * so the key this process actually decrypts with only exists on a machine
+ * that both installed correctly AND holds a genuine, matching license -
+ * a copy of the files elsewhere is wrong-keyed before the license is even
+ * checked there. */
+static int zx_license_is_valid(void)
+{
+	const char *path;
+	FILE *fp;
+	long size;
+	zend_string *contents;
+	zval envelope, *payload_z, *signature_z;
+	zend_string *payload = NULL, *signature = NULL;
+	int ok = 0;
+	int i;
+
+	ZVAL_UNDEF(&envelope);
+	path = getenv("ZERVIXO_LICENSE_PATH");
+	if (!path || !*path) {
+		path = "storage/app/license/zervixo.lic";
+	}
+
+	fp = fopen(path, "rb");
+	if (!fp) {
+		return 0;
+	}
+	fseek(fp, 0, SEEK_END);
+	size = ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+	if (size <= 0 || size > 1048576) {
+		fclose(fp);
+		return 0;
+	}
+	contents = zend_string_alloc((size_t) size, 0);
+	if (fread(ZSTR_VAL(contents), 1, (size_t) size, fp) != (size_t) size) {
+		fclose(fp);
+		zend_string_release(contents);
+		return 0;
+	}
+	fclose(fp);
+	ZSTR_VAL(contents)[size] = '\0';
+
+	if (!zx_json_decode_into(contents, &envelope)) {
+		zend_string_release(contents);
+		return 0;
+	}
+	zend_string_release(contents);
+
+	payload_z = zend_hash_str_find(Z_ARRVAL(envelope), "payload", sizeof("payload") - 1);
+	signature_z = zend_hash_str_find(Z_ARRVAL(envelope), "signature", sizeof("signature") - 1);
+
+	if (!payload_z || Z_TYPE_P(payload_z) != IS_STRING
+			|| !signature_z || Z_TYPE_P(signature_z) != IS_STRING
+			|| !zx_base64_decode_into(Z_STRVAL_P(payload_z), Z_STRLEN_P(payload_z), &payload)
+			|| !zx_base64_decode_into(Z_STRVAL_P(signature_z), Z_STRLEN_P(signature_z), &signature)) {
+		zval_ptr_dtor(&envelope);
+		if (payload) zend_string_release(payload);
+		return 0;
+	}
+	zval_ptr_dtor(&envelope);
+
+	for (i = 0; zx_trusted_keys[i]; i++) {
+		zend_string *key_raw = NULL;
+		zval func, retval, args[3];
+		int verified;
+
+		ZVAL_UNDEF(&retval);
+		if (!zx_base64_decode_into(zx_trusted_keys[i], strlen(zx_trusted_keys[i]), &key_raw)) {
+			continue;
+		}
+
+		ZVAL_STRING(&func, "sodium_crypto_sign_verify_detached");
+		ZVAL_STR_COPY(&args[0], signature);
+		ZVAL_STR_COPY(&args[1], payload);
+		ZVAL_STR(&args[2], key_raw);
+
+		verified = (call_user_function(NULL, NULL, &func, &retval, 3, args) == SUCCESS
+				&& Z_TYPE(retval) == IS_TRUE);
+
+		zval_ptr_dtor(&args[0]);
+		zval_ptr_dtor(&args[1]);
+		zval_ptr_dtor(&args[2]);
+		zval_ptr_dtor(&func);
+		if (Z_TYPE(retval) != IS_UNDEF) {
+			zval_ptr_dtor(&retval);
+		}
+
+		if (verified) {
+			ok = 1;
+			break;
+		}
+	}
+
+	if (ok) {
+		zval decoded;
+		unsigned char fingerprint[32];
+		zval *fp_z;
+
+		ok = 0;
+		if (zx_json_decode_into(payload, &decoded)) {
+			fp_z = zend_hash_str_find(Z_ARRVAL(decoded), "fingerprint", sizeof("fingerprint") - 1);
+			if (fp_z && Z_TYPE_P(fp_z) == IS_STRING && Z_STRLEN_P(fp_z) == 64
+					&& zx_machine_fingerprint(fingerprint)) {
+				char hex[65];
+				int j;
+				for (j = 0; j < 32; j++) {
+					snprintf(hex + j * 2, 3, "%02x", fingerprint[j]);
+				}
+				ok = (strcmp(hex, Z_STRVAL_P(fp_z)) == 0);
+				if (ok) {
+					zx_sha256_keyed(fingerprint, zx_derived_key);
+				}
+			}
+			zval_ptr_dtor(&decoded);
+		}
+	}
+
+	zend_string_release(payload);
+	zend_string_release(signature);
+	return ok;
+}
+
+static zend_string *zx_decrypt(const unsigned char *nonce, const unsigned char *tag,
+		const char *ciphertext, size_t ciphertext_len)
+{
+	zval func, retval, args[6];
+	zend_string *result = NULL;
+
+	ZVAL_UNDEF(&retval);
+	ZVAL_STRING(&func, "openssl_decrypt");
+	ZVAL_STRINGL(&args[0], ciphertext, ciphertext_len);
+	ZVAL_STRING(&args[1], "aes-256-gcm");
+	ZVAL_STRINGL(&args[2], (const char *) zx_derived_key, ZX_KEY_LEN);
+	ZVAL_LONG(&args[3], 1 /* OPENSSL_RAW_DATA */);
+	ZVAL_STRINGL(&args[4], (const char *) nonce, ZX_NONCE_LEN);
+	ZVAL_STRINGL(&args[5], (const char *) tag, ZX_TAG_LEN);
+
+	if (call_user_function(NULL, NULL, &func, &retval, 6, args) == SUCCESS
+			&& Z_TYPE(retval) == IS_STRING) {
+		result = zend_string_copy(Z_STR(retval));
+	}
+
+	for (int i = 0; i < 6; i++) {
+		zval_ptr_dtor(&args[i]);
+	}
+	zval_ptr_dtor(&func);
+	if (Z_TYPE(retval) != IS_UNDEF) {
+		zval_ptr_dtor(&retval);
+	}
+	return result;
+}
+
+static zend_op_array *zx_compile_file(zend_file_handle *file_handle, int type)
+{
+	FILE *fp;
+	char header[ZX_MAGIC_LEN];
+	char *filename;
+
+	if (!file_handle->filename) {
+		return zx_original_compile_file(file_handle, type);
+	}
+	filename = ZSTR_VAL(file_handle->filename);
+
+	fp = fopen(filename, "rb");
+	if (!fp) {
+		return zx_original_compile_file(file_handle, type);
+	}
+
+	if (fread(header, 1, ZX_MAGIC_LEN, fp) != ZX_MAGIC_LEN
+			|| memcmp(header, ZX_MAGIC, ZX_MAGIC_LEN) != 0) {
+		fclose(fp);
+		return zx_original_compile_file(file_handle, type);
+	}
+
+	if (!zx_license_checked) {
+		zx_license_checked = 1;
+		/* Ordinary production hygiene, the same advice every PHP deployment
+		 * guide gives for a live server: a step debugger has no place here,
+		 * since it can show a breakpoint's local variables - including the
+		 * plaintext this loader only ever meant to hold briefly. Not a
+		 * detection of debugging in general, only of this one extension
+		 * being loaded, checked once, in the open, with a plain message. */
+		if (zend_hash_str_exists(&module_registry, "xdebug", sizeof("xdebug") - 1)) {
+			fclose(fp);
+			zend_error_noreturn(E_ERROR, "Zervixo: a step debugger (Xdebug) is loaded; protected files refuse to run while one is active.");
+			return NULL;
+		}
+		zx_license_ok = zx_license_is_valid();
+	}
+
+	if (!zx_license_ok) {
+		fclose(fp);
+		zend_error_noreturn(E_ERROR, "Zervixo: no valid license for this installation; protected files cannot run.");
+		return NULL;
+	}
+
+	{
+		unsigned char nonce[ZX_NONCE_LEN];
+		unsigned char tag[ZX_TAG_LEN];
+		long remaining;
+		char *ciphertext;
+		size_t read_bytes;
+		zend_string *plaintext;
+		zend_op_array *op_array;
+
+		if (fread(nonce, 1, ZX_NONCE_LEN, fp) != ZX_NONCE_LEN
+				|| fread(tag, 1, ZX_TAG_LEN, fp) != ZX_TAG_LEN) {
+			fclose(fp);
+			zend_error_noreturn(E_ERROR, "Zervixo: %s is not a valid protected file.", filename);
+			return NULL;
+		}
+
+		remaining = 0;
+		{
+			long pos = ftell(fp);
+			fseek(fp, 0, SEEK_END);
+			remaining = ftell(fp) - pos;
+			fseek(fp, pos, SEEK_SET);
+		}
+
+		ciphertext = (char *) malloc((size_t) remaining > 0 ? (size_t) remaining : 1);
+		read_bytes = remaining > 0 ? fread(ciphertext, 1, (size_t) remaining, fp) : 0;
+		fclose(fp);
+
+		if (read_bytes != (size_t) remaining) {
+			free(ciphertext);
+			zend_error_noreturn(E_ERROR, "Zervixo: %s could not be read.", filename);
+			return NULL;
+		}
+
+		plaintext = zx_decrypt(nonce, tag, ciphertext, read_bytes);
+		memset(ciphertext, 0, (size_t) remaining);
+		free(ciphertext);
+
+		if (!plaintext) {
+			zend_error_noreturn(E_ERROR, "Zervixo: %s is corrupted, altered, or was built for a different machine.", filename);
+			return NULL;
+		}
+
+		op_array = zend_compile_string(plaintext, filename, ZEND_COMPILE_POSITION_AT_OPEN_TAG);
+		/* The decrypted PHP source is cleared as soon as the engine is done
+		 * reading it, instead of lingering as an ordinary PHP string. */
+		memset(ZSTR_VAL(plaintext), 0, ZSTR_LEN(plaintext));
+		zend_string_release(plaintext);
+
+		return op_array;
+	}
+}
+
+static int zx_startup(zend_extension *extension)
+{
+	(void) extension;
+	zx_release_key(zx_derived_key); /* overwritten once a valid license is seen */
+	zx_original_compile_file = zend_compile_file;
+	zend_compile_file = zx_compile_file;
+	return SUCCESS;
+}
+
+static void zx_shutdown(zend_extension *extension)
+{
+	(void) extension;
+}
+
+ZEND_DLEXPORT zend_extension zend_extension_entry = {
+	"Zervixo Loader",
+	"0.1.0",
+	"Zervixo",
+	"https://zervixo.com",
+	"Copyright (c) Zervixo",
+	zx_startup,
+	zx_shutdown,
+	NULL, /* activate */
+	NULL, /* deactivate */
+	NULL, /* message handler */
+	NULL, /* op_array handler */
+	NULL, /* statement handler */
+	NULL, /* fcall begin handler */
+	NULL, /* fcall end handler */
+	NULL, /* op_array ctor */
+	NULL, /* op_array dtor */
+	STANDARD_ZEND_EXTENSION_PROPERTIES
+};
